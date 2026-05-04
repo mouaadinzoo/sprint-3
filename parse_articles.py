@@ -1,0 +1,468 @@
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+from xml.etree import ElementTree as ET
+
+
+ABSTRACT_RE = re.compile(r"^abstract\s*[:.\-\u2013\u2014]?\s*(.*)$", re.IGNORECASE)
+INTRO_RE = re.compile(r"^(?:[ivxlcdm]+\.?\s+|\d+\.?\s+)?introduction\b", re.IGNORECASE)
+BIBLIO_RE = re.compile(
+    r"^(?:(?:[ivxlcdm]+|\d+)\.?\s+)?(?:references|bibliography|bibliographie|r[eé]f[eé]rences)\s*$",
+    re.IGNORECASE,
+)
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+NEXT_SECTION_RE = re.compile(
+    r"^(?:keywords|index terms|introduction|(?:[ivxlcdm]+|\d+)\.?\s+[a-z].*|"
+    r"related work|background|methods?|methodology|results|discussion|"
+    r"conclusion|future work|references|bibliography)\b",
+    re.IGNORECASE,
+)
+
+NOISE_RE = re.compile(
+    r"licens|copyright|all rights|^c\s+\d{4}|^\d+$|^doi\b|^https?://|^www\.",
+    re.IGNORECASE,
+)
+
+HEADER_NOISE_RE = re.compile(
+    r"proceedings|conference|workshop|pages?\s+\d+|association for computational linguistics|"
+    r"springer|copyright|\d{4}$",
+    re.IGNORECASE,
+)
+
+AFFILIATION_WORDS = {
+    "association",
+    "avignon",
+    "canada",
+    "carnegie",
+    "cedex",
+    "center",
+    "centre",
+    "chemin",
+    "cnrs",
+    "college",
+    "department",
+    "departement",
+    "ecole",
+    "faculty",
+    "france",
+    "google",
+    "grenoble",
+    "institute",
+    "instituto",
+    "laboratoire",
+    "laboratory",
+    "linguistics",
+    "marseille",
+    "mexico",
+    "montreal",
+    "polytechnique",
+    "quebec",
+    "research",
+    "school",
+    "spain",
+    "universite",
+    "university",
+    "upf",
+    "vannes",
+}
+
+TITLE_CONTINUATION_WORDS = {
+    "a",
+    "and",
+    "for",
+    "from",
+    "in",
+    "of",
+    "on",
+    "the",
+    "to",
+    "using",
+    "with",
+}
+
+TITLE_CONTINUATION_TERMS = {
+    "article",
+    "boundary",
+    "classification",
+    "evaluation",
+    "metadata",
+    "summarization",
+    "tasks",
+    "units",
+}
+
+
+@dataclass(slots=True)
+class ParsedArticle:
+    source_filename: str
+    title: str
+    authors: str
+    emails: list[str]
+    abstract: str
+    biblio: str
+
+
+PdfConverter = Callable[[Path], str]
+
+
+def normalize_line(line: str) -> str:
+    return re.sub(r"\s+", " ", line).strip(" \t-")
+
+
+def normalize_for_match(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(char for char in normalized if not unicodedata.combining(char)).replace("?", "")
+
+
+def text_lines(text: str) -> list[str]:
+    return [line for line in (normalize_line(line) for line in text.splitlines()) if line]
+
+
+def is_noise(line: str) -> bool:
+    stripped = normalize_for_match(line).lower().strip()
+    if NOISE_RE.search(stripped):
+        return True
+    if re.fullmatch(r"\d+(?:st|nd|rd|th)", stripped):
+        return True
+    if stripped == "letter" or stripped.startswith("letter communicated"):
+        return True
+    if stripped.startswith("communicated by"):
+        return True
+    if re.fullmatch(r"[\W_]+", stripped):
+        return True
+    return len(stripped) <= 2
+
+
+def is_header_noise(line: str) -> bool:
+    return is_noise(line) or HEADER_NOISE_RE.search(normalize_for_match(line)) is not None
+
+
+def is_affiliation(line: str) -> bool:
+    lowered = normalize_for_match(line).lower()
+    if "@" in lowered:
+        return True
+    if re.search(r"\b\d{4,}\b", lowered):
+        return True
+    words = set(re.findall(r"[a-z]+", lowered))
+    return bool(words & AFFILIATION_WORDS)
+
+
+def looks_like_author(line: str) -> bool:
+    simplified = normalize_for_match(line)
+    if is_affiliation(simplified):
+        return False
+    tokens = re.findall(r"[A-Za-z][A-Za-z'`-]*", simplified)
+    if not 2 <= len(tokens) <= 30:
+        return False
+
+    particles = {"and", "da", "de", "del", "le", "van", "von"}
+    important = [
+        token
+        for token in tokens
+        if token.lower() not in particles and not (len(token) == 1 and token.islower())
+    ]
+    capitalized = sum(token[0].isupper() for token in important)
+    connectors = simplified.count(",") + simplified.count("&")
+    if " and " in simplified.lower() or simplified.lower().startswith("and "):
+        connectors += 1
+
+    return capitalized >= 2 and (connectors > 0 or capitalized == len(important))
+
+
+def should_extend_title(title_lines: list[str], line: str) -> bool:
+    words = line.split()
+    if not 1 <= len(words) <= 14:
+        return False
+    if any(separator in line for separator in (",", "@")):
+        return False
+    if "." in line or ":" in line:
+        return False
+    previous = title_lines[-1].split()[-1].lower()
+    if previous in TITLE_CONTINUATION_WORDS:
+        return True
+    if line[0].islower():
+        return True
+    if len(title_lines) == 1 and len(title_lines[0].split()) == 1:
+        return True
+    lower_words = {word.lower().strip(".,:;") for word in words}
+    if lower_words & TITLE_CONTINUATION_TERMS:
+        return not is_affiliation(line)
+    if looks_like_author(line) or is_affiliation(line):
+        return False
+    return False
+
+
+def find_abstract_index(lines: list[str]) -> int | None:
+    for index, line in enumerate(lines):
+        if ABSTRACT_RE.match(line):
+            return index
+    return None
+
+
+def extract_title_and_authors(lines: list[str], stop_index: int | None) -> tuple[str, str]:
+    header_limit = stop_index if stop_index is not None else min(len(lines), 20)
+    header = [line for line in lines[:header_limit] if not is_header_noise(line)]
+    if not header:
+        return "", ""
+
+    title_lines = [header[0]]
+    for line in header[1:]:
+        if len(title_lines) < 3 and should_extend_title(title_lines, line):
+            title_lines.append(line)
+            continue
+        break
+
+    author_lines: list[str] = []
+    for line in header[len(title_lines):]:
+        if ABSTRACT_RE.match(line) or INTRO_RE.match(line):
+            break
+        if is_noise(line) or is_affiliation(line):
+            if author_lines:
+                continue
+            continue
+        if looks_like_author(line):
+            author_lines.append(clean_author_line(line))
+            continue
+        if author_lines:
+            break
+
+    return " ".join(title_lines).strip(), ", ".join(author_lines)
+
+
+def clean_author_line(line: str) -> str:
+    cleaned = re.sub(r"[\[\]\\*†‡§]", "", line)
+    cleaned = re.sub(r"\b\d+(?:st|nd|rd|th)\b", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip(" ,")
+
+
+def extract_abstract(lines: list[str], abstract_index: int | None, title: str, authors: str) -> str:
+    if abstract_index is not None and ABSTRACT_RE.match(lines[abstract_index]):
+        match = ABSTRACT_RE.match(lines[abstract_index])
+        collected = [match.group(1).lstrip(" .:-\u2013\u2014").strip()] if match and match.group(1).strip() else []
+        start = abstract_index + 1
+    elif abstract_index is not None:
+        collected = []
+        start = abstract_index
+    else:
+        collected = []
+        start = skip_header(lines, title, authors)
+
+    for line in lines[start:]:
+        if collected and NEXT_SECTION_RE.match(line):
+            break
+        if ABSTRACT_RE.match(line):
+            continue
+        if is_noise(line) or is_affiliation(line):
+            if collected:
+                break
+            continue
+        if not collected and len(line) < 25:
+            continue
+        collected.append(line)
+
+    return " ".join(collected).strip()
+
+
+def extract_emails(text: str) -> list[str]:
+    emails: list[str] = []
+    for email in EMAIL_RE.findall(text):
+        if email not in emails:
+            emails.append(email)
+    return emails
+
+
+def extract_biblio(lines: list[str]) -> str:
+    for index, line in enumerate(lines):
+        if BIBLIO_RE.match(line):
+            collected = [candidate for candidate in lines[index + 1:] if not is_noise(candidate)]
+            return " ".join(collected).strip()
+    return ""
+
+
+def split_author_names(authors: str) -> list[str]:
+    if not authors.strip():
+        return []
+    normalized = re.sub(r"\s+\band\b\s+", ", ", authors)
+    names = [name.strip(" ,") for name in normalized.split(",") if name.strip(" ,")]
+    return names or [authors.strip()]
+
+
+def xml_text(text: str) -> str:
+    return "".join(
+        char
+        for char in text
+        if char in "\t\n\r" or ord(char) >= 0x20
+    )
+
+
+def skip_header(lines: list[str], title: str, authors: str) -> int:
+    title_words = len(title.split())
+    seen = 0
+    index = 0
+    for index, line in enumerate(lines):
+        seen += len(line.split())
+        if title_words and seen >= title_words:
+            break
+    if authors:
+        author_parts = [part.strip() for part in re.split(r",| and ", authors) if part.strip()]
+        for candidate_index in range(index + 1, min(index + 15, len(lines))):
+            if any(part and part in lines[candidate_index] for part in author_parts):
+                index = candidate_index
+    return index + 1
+
+
+def parse_article_text(text: str, source_filename: str) -> ParsedArticle:
+    lines = text_lines(text)
+    abstract_index = find_abstract_index(lines)
+    title, authors = extract_title_and_authors(lines, abstract_index)
+    abstract = extract_abstract(lines, abstract_index, title, authors)
+    emails = extract_emails(text)
+    biblio = extract_biblio(lines)
+    return ParsedArticle(source_filename, title, authors, emails, abstract, biblio)
+
+
+def convert_pdf_to_text(pdf_path: Path, pdftotext_command: str = "pdftotext") -> str:
+    completed = subprocess.run(
+        [pdftotext_command, "-raw", "-enc", "UTF-8", str(pdf_path), "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+    )
+    return completed.stdout
+
+
+def write_output(article: ParsedArticle, output_path: Path) -> None:
+    payload = "\n".join(
+        [article.source_filename, article.title, article.authors, article.abstract]
+    )
+    output_path.write_text(f"{payload}\n", encoding="utf-8")
+
+
+def write_xml_output(article: ParsedArticle, output_path: Path) -> None:
+    root = ET.Element("article")
+    ET.SubElement(root, "preamble").text = xml_text(article.source_filename)
+    ET.SubElement(root, "titre").text = xml_text(article.title)
+
+    authors_element = ET.SubElement(root, "auteurs")
+    author_names = split_author_names(article.authors)
+    max_count = max(len(author_names), len(article.emails), 1 if article.authors or article.emails else 0)
+    for index in range(max_count):
+        author_element = ET.SubElement(authors_element, "auteur")
+        ET.SubElement(author_element, "name").text = xml_text(author_names[index]) if index < len(author_names) else ""
+        ET.SubElement(author_element, "mail").text = xml_text(article.emails[index]) if index < len(article.emails) else ""
+
+    ET.SubElement(root, "abstract").text = xml_text(article.abstract)
+    ET.SubElement(root, "biblio").text = xml_text(article.biblio)
+
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="  ")
+    tree.write(output_path, encoding="utf-8", xml_declaration=True)
+
+
+def recreate_output_dir(output_dir: Path) -> None:
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def process_directory(
+    input_dir: Path,
+    output_subdir: str,
+    output_type: str = "text",
+    converter: PdfConverter | None = None,
+) -> tuple[int, Path, list[str]]:
+    pdf_files = sorted(path for path in input_dir.glob("*.pdf") if path.is_file())
+    if not pdf_files:
+        raise FileNotFoundError(f"No PDF files found in '{input_dir}'.")
+
+    output_dir = input_dir / output_subdir
+    recreate_output_dir(output_dir)
+
+    failures: list[str] = []
+    pdf_to_text = converter or convert_pdf_to_text
+    for pdf_path in pdf_files:
+        try:
+            article = parse_article_text(pdf_to_text(pdf_path), pdf_path.name)
+        except subprocess.CalledProcessError as exc:
+            failures.append(f"{pdf_path.name}: pdftotext exit code {exc.returncode}")
+            article = ParsedArticle(pdf_path.name, "", "", [], "", "")
+        if output_type == "xml":
+            write_xml_output(article, output_dir / f"{pdf_path.stem}.xml")
+        else:
+            write_output(article, output_dir / f"{pdf_path.stem}.txt")
+
+    return len(pdf_files), output_dir, failures
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Convert PDF articles with pdftotext -raw, then extract text or XML metadata."
+    )
+    parser.add_argument("input_dir", type=Path, help="Directory containing PDF files.")
+    output_group = parser.add_mutually_exclusive_group()
+    output_group.add_argument(
+        "-t",
+        "--text",
+        action="store_true",
+        help="Write Sprint 2 plain-text .txt outputs.",
+    )
+    output_group.add_argument(
+        "-x",
+        "--xml",
+        action="store_true",
+        help="Write Sprint 3 UTF-8 XML .xml outputs.",
+    )
+    parser.add_argument(
+        "--output-subdir",
+        default="parsed_output",
+        help="Name of the subdirectory created inside input_dir.",
+    )
+    parser.add_argument(
+        "--pdftotext",
+        default="pdftotext",
+        help="pdftotext executable name or full path.",
+    )
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    input_dir = args.input_dir.resolve()
+    if not input_dir.is_dir():
+        parser.error(f"'{input_dir}' is not a directory.")
+
+    try:
+        processed_count, output_dir, failures = process_directory(
+            input_dir,
+            args.output_subdir,
+            output_type="xml" if args.xml else "text",
+            converter=lambda pdf_path: convert_pdf_to_text(pdf_path, args.pdftotext),
+        )
+    except FileNotFoundError:
+        parser.error(
+            "pdftotext was not found or no PDF files were found. Install Poppler/pdftotext "
+            "or pass the full path with --pdftotext."
+        )
+
+    print(f"Processed {processed_count} PDF file(s).")
+    print(f"Output directory: {output_dir}")
+    if failures:
+        print("Conversion warning(s):")
+        for failure in failures:
+            print(f"- {failure}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
