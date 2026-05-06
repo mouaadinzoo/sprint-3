@@ -178,12 +178,19 @@ class ParseArticleTextTests(unittest.TestCase):
         text = """
         XML Output for Scientific Articles
         Alice Martin, Bob Leroy
+        University of Test, 123 Research Street
         alice@example.org
         bob@example.org
         Abstract
         This paper presents XML output for parsed articles.
         Introduction
+        This introduction presents the problem.
+        2 Method
         Body starts here.
+        Discussion
+        The results are discussed here.
+        Conclusion
+        The parser satisfies the expected XML structure.
         References
         [1] A. Author. A useful paper.
         [2] B. Author. Another useful paper.
@@ -192,6 +199,11 @@ class ParseArticleTextTests(unittest.TestCase):
         parsed = parse_article_text(text, "xml-paper.pdf")
 
         self.assertEqual(parsed.emails, ["alice@example.org", "bob@example.org"])
+        self.assertEqual(parsed.affiliation, "University of Test, 123 Research Street")
+        self.assertEqual(parsed.introduction, "This introduction presents the problem.")
+        self.assertEqual(parsed.body, "Body starts here.")
+        self.assertEqual(parsed.discussion, "The results are discussed here.")
+        self.assertEqual(parsed.conclusion, "The parser satisfies the expected XML structure.")
         self.assertEqual(
             parsed.biblio,
             "[1] A. Author. A useful paper. [2] B. Author. Another useful paper.",
@@ -209,10 +221,15 @@ class ParseArticleTextTests(unittest.TestCase):
                     [
                         "XML Output for Scientific Articles",
                         "Alice Martin, Bob Leroy",
+                        "University of Test",
                         "alice@example.org",
                         "bob@example.org",
                         "Abstract",
                         "This paper presents XML output.",
+                        "Introduction",
+                        "Intro text.",
+                        "Conclusion",
+                        "Done.",
                         "References",
                         "[1] Reference.",
                     ]
@@ -229,10 +246,43 @@ class ParseArticleTextTests(unittest.TestCase):
             self.assertEqual(failures, [])
             xml_text = (output_dir / "paper.xml").read_text(encoding="utf-8")
             self.assertIn("<article>", xml_text)
-            self.assertIn("<preamble>paper.pdf</preamble>", xml_text)
+            self.assertIn("<preambule>paper.pdf</preambule>", xml_text)
             self.assertIn("<titre>XML Output for Scientific Articles</titre>", xml_text)
             self.assertIn("<mail>alice@example.org</mail>", xml_text)
+            self.assertIn("<affiliation>University of Test</affiliation>", xml_text)
+            self.assertIn("<introduction>Intro text.</introduction>", xml_text)
+            self.assertIn("<conclusion>Done.</conclusion>", xml_text)
             self.assertIn("<biblio>[1] Reference.</biblio>", xml_text)
+
+    def test_process_directory_can_parse_selected_pdf_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            input_dir = Path(tmpdir)
+            first = input_dir / "first.pdf"
+            second = input_dir / "second.pdf"
+            first.write_bytes(b"%PDF first placeholder")
+            second.write_bytes(b"%PDF second placeholder")
+
+            def fake_converter(pdf_path: Path) -> str:
+                return "\n".join(
+                    [
+                        f"Title for {pdf_path.stem}",
+                        "John Doe",
+                        "Abstract",
+                        "Selected PDF parsing works.",
+                    ]
+                )
+
+            processed_count, output_dir, failures = process_directory(
+                input_dir,
+                "selected_output",
+                converter=fake_converter,
+                selected_files=[second],
+            )
+
+            self.assertEqual(processed_count, 1)
+            self.assertEqual(failures, [])
+            self.assertFalse((output_dir / "first.txt").exists())
+            self.assertTrue((output_dir / "second.txt").exists())
 
 
 if __name__ == "__main__":
