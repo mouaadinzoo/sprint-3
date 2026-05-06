@@ -14,7 +14,7 @@ Aucune conversion en ligne via navigateur n'est utilisee.
 
 ```bash
 sudo apt update
-sudo apt install python3 poppler-utils
+sudo apt install python3 python3-tk poppler-utils
 ```
 
 ## Lancement
@@ -24,11 +24,16 @@ Depuis le dossier du projet :
 ```bash
 python3 parse_articles.py -t /chemin/vers/dossier_pdf
 python3 parse_articles.py -x /chemin/vers/dossier_pdf
+python3 parse_articles.py -x /chemin/vers/dossier_pdf --gui
 ```
 
 Au demarrage, le programme affiche un menu textuel avec les PDF disponibles.
 Il est possible de choisir un seul PDF, plusieurs PDF avec une liste comme `1,3`,
 ou tous les PDF avec `A`.
+
+Avec `--gui`, le programme ouvre une fenetre Tkinter avec des cases a cocher.
+Si Tkinter n'est pas disponible ou si la fenetre ne peut pas s'ouvrir, le menu
+textuel est reutilise automatiquement.
 
 Pour parser tous les PDF sans afficher le menu :
 

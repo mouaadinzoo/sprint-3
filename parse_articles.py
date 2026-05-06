@@ -526,6 +526,12 @@ def find_pdf_files(input_dir: Path) -> list[Path]:
     return sorted(path for path in input_dir.glob("*.pdf") if path.is_file())
 
 
+def print_selected_pdf_files(pdf_files: list[Path]) -> None:
+    print("PDF selectionnes :")
+    for pdf_path in pdf_files:
+        print(f"- {pdf_path.name}")
+
+
 def choose_pdf_files(pdf_files: list[Path]) -> list[Path]:
     print("PDF disponibles :")
     for index, pdf_path in enumerate(pdf_files, start=1):
@@ -550,6 +556,96 @@ def choose_pdf_files(pdf_files: list[Path]) -> list[Path]:
         if selected_indexes and all(1 <= index <= len(pdf_files) for index in selected_indexes):
             return [pdf_files[index - 1] for index in dict.fromkeys(selected_indexes)]
         print("Choix invalide.")
+
+
+def choose_pdf_files_gui(pdf_files: list[Path]) -> list[Path] | None:
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except ImportError:
+        print("Tkinter indisponible, retour au menu texte.")
+        return None
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        print("Impossible d'ouvrir la fenetre graphique, retour au menu texte.")
+        return None
+
+    selected_files: list[Path] = []
+    variables = [tk.BooleanVar(value=False) for _ in pdf_files]
+
+    def submit_selection() -> None:
+        nonlocal selected_files
+        selected_files = [
+            pdf_path for pdf_path, selected in zip(pdf_files, variables) if selected.get()
+        ]
+        root.destroy()
+
+    def select_all() -> None:
+        for selected in variables:
+            selected.set(True)
+
+    def clear_all() -> None:
+        for selected in variables:
+            selected.set(False)
+
+    def cancel_selection() -> None:
+        selected_files.clear()
+        root.destroy()
+
+    root.title("Selection des PDF")
+    root.geometry("520x420")
+    root.minsize(360, 260)
+    root.protocol("WM_DELETE_WINDOW", cancel_selection)
+
+    main_frame = ttk.Frame(root, padding=12)
+    main_frame.pack(fill="both", expand=True)
+
+    ttk.Label(main_frame, text="Choisissez les PDF a parser :").pack(anchor="w")
+
+    list_frame = ttk.Frame(main_frame)
+    list_frame.pack(fill="both", expand=True, pady=(8, 12))
+
+    canvas = tk.Canvas(list_frame, highlightthickness=0)
+    scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+    checkboxes_frame = ttk.Frame(canvas)
+    window_id = canvas.create_window((0, 0), window=checkboxes_frame, anchor="nw")
+
+    def update_scroll_region(_: object) -> None:
+        canvas.configure(scrollregion=canvas.bbox("all"))
+
+    def resize_inner_frame(event: object) -> None:
+        canvas.itemconfigure(window_id, width=event.width)
+
+    checkboxes_frame.bind("<Configure>", update_scroll_region)
+    canvas.bind("<Configure>", resize_inner_frame)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    for pdf_path, selected in zip(pdf_files, variables):
+        ttk.Checkbutton(
+            checkboxes_frame,
+            text=pdf_path.name,
+            variable=selected,
+        ).pack(anchor="w", fill="x", padx=4, pady=2)
+
+    buttons_frame = ttk.Frame(main_frame)
+    buttons_frame.pack(fill="x")
+
+    ttk.Button(buttons_frame, text="Parser selection", command=submit_selection).pack(
+        side="left", padx=(0, 8)
+    )
+    ttk.Button(buttons_frame, text="Tout cocher", command=select_all).pack(side="left", padx=(0, 8))
+    ttk.Button(buttons_frame, text="Tout decocher", command=clear_all).pack(side="left", padx=(0, 8))
+    ttk.Button(buttons_frame, text="Annuler", command=cancel_selection).pack(side="right")
+
+    root.mainloop()
+
+    if selected_files:
+        print_selected_pdf_files(selected_files)
+    return selected_files
 
 
 def process_directory(
@@ -615,6 +711,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Process all PDF files without opening the selection menu.",
     )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Open a Tkinter selection window and fall back to the text menu if unavailable.",
+    )
     return parser
 
 
@@ -630,7 +731,14 @@ def main() -> int:
         available_pdf_files = find_pdf_files(input_dir)
         if not available_pdf_files:
             raise FileNotFoundError
-        selected_files = available_pdf_files if args.all else choose_pdf_files(available_pdf_files)
+        if args.all:
+            selected_files = available_pdf_files
+        elif args.gui:
+            selected_files = choose_pdf_files_gui(available_pdf_files)
+            if selected_files is None:
+                selected_files = choose_pdf_files(available_pdf_files)
+        else:
+            selected_files = choose_pdf_files(available_pdf_files)
         if not selected_files:
             print("Aucun PDF selectionne.")
             return 0
