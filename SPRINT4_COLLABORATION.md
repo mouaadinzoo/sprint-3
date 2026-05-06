@@ -50,3 +50,9 @@ python3 -m unittest discover -s tests -v
 ```
 
 Ne pas faire de push sans accord du responsable de l'equipe.
+
+## Verification menu - machine 2
+
+Le menu de selection des PDF a ete verifie sur la branche sprint-4.
+Il permet de choisir un PDF, plusieurs PDF, tous les PDF avec A, ou de quitter avec 0.
+L'option --all est conservee pour parser tout le dossier sans menu.
