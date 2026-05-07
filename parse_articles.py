@@ -17,6 +17,14 @@ BIBLIO_RE = re.compile(
     r"^(?:(?:[ivxlcdm]+|\d+)\.?\s+)?(?:references|bibliography|bibliographie|r[eé]f[eé]rences)\s*$",
     re.IGNORECASE,
 )
+CONCLUSION_RE = re.compile(
+    r"^(?:(?:[ivxlcdm]+|\d+)\.?\s+)?(?:conclusion|conclusions|conclusion et perspectives)\b",
+    re.IGNORECASE,
+)
+DISCUSSION_RE = re.compile(
+    r"^(?:(?:[ivxlcdm]+|\d+)\.?\s+)?discussion\b",
+    re.IGNORECASE,
+)
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 NEXT_SECTION_RE = re.compile(
     r"^(?:keywords|index terms|introduction|(?:[ivxlcdm]+|\d+)\.?\s+[a-z].*|"
@@ -105,7 +113,12 @@ class ParsedArticle:
     title: str
     authors: str
     emails: list[str]
+    affiliation: str
     abstract: str
+    introduction: str
+    body: str
+    conclusion: str
+    discussion: str
     biblio: str
 
 
@@ -286,6 +299,98 @@ def extract_biblio(lines: list[str]) -> str:
     return ""
 
 
+def find_section_index(lines: list[str], pattern: re.Pattern[str]) -> int | None:
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            return index
+    return None
+
+
+def find_body_start_index(lines: list[str], intro_index: int | None, stop_indexes: list[int | None]) -> int | None:
+    if intro_index is None:
+        return None
+    first_stop = min(
+        [index for index in stop_indexes if index is not None and index > intro_index],
+        default=len(lines),
+    )
+    for index in range(intro_index + 1, first_stop):
+        line = lines[index]
+        if NEXT_SECTION_RE.match(line) and not INTRO_RE.match(line):
+            return index
+    return None
+
+
+def clean_section_heading(line: str, pattern: re.Pattern[str]) -> str:
+    return pattern.sub("", line, count=1).lstrip(" .:-\u2013\u2014").strip()
+
+
+def collect_section(
+    lines: list[str],
+    start_index: int | None,
+    start_pattern: re.Pattern[str],
+    stop_indexes: list[int | None],
+) -> str:
+    if start_index is None:
+        return ""
+
+    stop_candidates = [index for index in stop_indexes if index is not None and index > start_index]
+    stop_index = min(stop_candidates) if stop_candidates else len(lines)
+    first_line = clean_section_heading(lines[start_index], start_pattern)
+    collected = [first_line] if first_line and not is_noise(first_line) else []
+    collected.extend(line for line in lines[start_index + 1:stop_index] if not is_noise(line))
+    return " ".join(collected).strip()
+
+
+def extract_body(
+    lines: list[str],
+    intro_index: int | None,
+    stop_indexes: list[int | None],
+    title: str,
+    authors: str,
+    abstract: str,
+) -> str:
+    start_index = intro_index + 1 if intro_index is not None else skip_header(lines, title, authors)
+    stop_candidates = [index for index in stop_indexes if index is not None and index > start_index]
+    stop_index = min(stop_candidates) if stop_candidates else len(lines)
+    collected = []
+    abstract_seen = not abstract
+    for line in lines[start_index:stop_index]:
+        if abstract and not abstract_seen:
+            if line in abstract or abstract.startswith(line):
+                continue
+            abstract_seen = True
+        if not is_noise(line):
+            collected.append(line)
+    return " ".join(collected).strip()
+
+
+def extract_affiliation(lines: list[str], stop_index: int | None, authors: str) -> str:
+    if not authors:
+        return ""
+    header_limit = stop_index if stop_index is not None else min(len(lines), 25)
+    author_names = split_author_names(authors)
+    first_author_index: int | None = None
+    for index, line in enumerate(lines[:header_limit]):
+        if any(name and name in line for name in author_names):
+            first_author_index = index
+            break
+    if first_author_index is None:
+        return ""
+
+    collected = []
+    for line in lines[first_author_index + 1:header_limit]:
+        if ABSTRACT_RE.match(line) or INTRO_RE.match(line):
+            break
+        if EMAIL_RE.search(line):
+            continue
+        if is_affiliation(line) and not is_noise(line):
+            collected.append(line)
+            continue
+        if collected and not looks_like_author(line):
+            collected.append(line)
+    return " ".join(collected).strip()
+
+
 def split_author_names(authors: str) -> list[str]:
     if not authors.strip():
         return []
@@ -324,8 +429,46 @@ def parse_article_text(text: str, source_filename: str) -> ParsedArticle:
     title, authors = extract_title_and_authors(lines, abstract_index)
     abstract = extract_abstract(lines, abstract_index, title, authors)
     emails = extract_emails(text)
+    affiliation = extract_affiliation(lines, abstract_index, authors)
+    intro_index = find_section_index(lines, INTRO_RE)
+    discussion_index = find_section_index(lines, DISCUSSION_RE)
+    conclusion_index = find_section_index(lines, CONCLUSION_RE)
+    biblio_index = find_section_index(lines, BIBLIO_RE)
+    body_start_index = find_body_start_index(
+        lines,
+        intro_index,
+        [discussion_index, conclusion_index, biblio_index],
+    )
+    introduction = collect_section(
+        lines,
+        intro_index,
+        INTRO_RE,
+        [body_start_index, discussion_index, conclusion_index, biblio_index],
+    )
+    body = extract_body(
+        lines,
+        body_start_index or intro_index,
+        [discussion_index, conclusion_index, biblio_index],
+        title,
+        authors,
+        abstract,
+    )
+    discussion = collect_section(lines, discussion_index, DISCUSSION_RE, [conclusion_index, biblio_index])
+    conclusion = collect_section(lines, conclusion_index, CONCLUSION_RE, [discussion_index, biblio_index])
     biblio = extract_biblio(lines)
-    return ParsedArticle(source_filename, title, authors, emails, abstract, biblio)
+    return ParsedArticle(
+        source_filename,
+        title,
+        authors,
+        emails,
+        affiliation,
+        abstract,
+        introduction,
+        body,
+        conclusion,
+        discussion,
+        biblio,
+    )
 
 
 def convert_pdf_to_text(pdf_path: Path, pdftotext_command: str = "pdftotext") -> str:
@@ -349,7 +492,7 @@ def write_output(article: ParsedArticle, output_path: Path) -> None:
 
 def write_xml_output(article: ParsedArticle, output_path: Path) -> None:
     root = ET.Element("article")
-    ET.SubElement(root, "preamble").text = xml_text(article.source_filename)
+    ET.SubElement(root, "preambule").text = xml_text(article.source_filename)
     ET.SubElement(root, "titre").text = xml_text(article.title)
 
     authors_element = ET.SubElement(root, "auteurs")
@@ -359,8 +502,13 @@ def write_xml_output(article: ParsedArticle, output_path: Path) -> None:
         author_element = ET.SubElement(authors_element, "auteur")
         ET.SubElement(author_element, "name").text = xml_text(author_names[index]) if index < len(author_names) else ""
         ET.SubElement(author_element, "mail").text = xml_text(article.emails[index]) if index < len(article.emails) else ""
+        ET.SubElement(author_element, "affiliation").text = xml_text(article.affiliation)
 
     ET.SubElement(root, "abstract").text = xml_text(article.abstract)
+    ET.SubElement(root, "introduction").text = xml_text(article.introduction)
+    ET.SubElement(root, "corps").text = xml_text(article.body)
+    ET.SubElement(root, "conclusion").text = xml_text(article.conclusion)
+    ET.SubElement(root, "discussion").text = xml_text(article.discussion)
     ET.SubElement(root, "biblio").text = xml_text(article.biblio)
 
     tree = ET.ElementTree(root)
@@ -374,13 +522,140 @@ def recreate_output_dir(output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
 
+def find_pdf_files(input_dir: Path) -> list[Path]:
+    return sorted(path for path in input_dir.glob("*.pdf") if path.is_file())
+
+
+def print_selected_pdf_files(pdf_files: list[Path]) -> None:
+    print("PDF selectionnes :")
+    for pdf_path in pdf_files:
+        print(f"- {pdf_path.name}")
+
+
+def choose_pdf_files(pdf_files: list[Path]) -> list[Path]:
+    print("PDF disponibles :")
+    for index, pdf_path in enumerate(pdf_files, start=1):
+        print(f"{index}. {pdf_path.name}")
+    print("A. Tous les fichiers")
+    print("0. Quitter")
+
+    while True:
+        choice = input("Choix (ex: 1,3 ou A) : ").strip()
+        if choice.lower() == "a":
+            return pdf_files
+        if choice == "0":
+            return []
+        selected_indexes: list[int] = []
+        try:
+            for item in choice.split(","):
+                selected_indexes.append(int(item.strip()))
+        except ValueError:
+            print("Choix invalide.")
+            continue
+
+        if selected_indexes and all(1 <= index <= len(pdf_files) for index in selected_indexes):
+            return [pdf_files[index - 1] for index in dict.fromkeys(selected_indexes)]
+        print("Choix invalide.")
+
+
+def choose_pdf_files_gui(pdf_files: list[Path]) -> list[Path] | None:
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except ImportError:
+        print("Tkinter indisponible, retour au menu texte.")
+        return None
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        print("Impossible d'ouvrir la fenetre graphique, retour au menu texte.")
+        return None
+
+    selected_files: list[Path] = []
+    variables = [tk.BooleanVar(value=False) for _ in pdf_files]
+
+    def submit_selection() -> None:
+        nonlocal selected_files
+        selected_files = [
+            pdf_path for pdf_path, selected in zip(pdf_files, variables) if selected.get()
+        ]
+        root.destroy()
+
+    def select_all() -> None:
+        for selected in variables:
+            selected.set(True)
+
+    def clear_all() -> None:
+        for selected in variables:
+            selected.set(False)
+
+    def cancel_selection() -> None:
+        selected_files.clear()
+        root.destroy()
+
+    root.title("Selection des PDF")
+    root.geometry("520x420")
+    root.minsize(360, 260)
+    root.protocol("WM_DELETE_WINDOW", cancel_selection)
+
+    main_frame = ttk.Frame(root, padding=12)
+    main_frame.pack(fill="both", expand=True)
+
+    ttk.Label(main_frame, text="Choisissez les PDF a parser :").pack(anchor="w")
+
+    list_frame = ttk.Frame(main_frame)
+    list_frame.pack(fill="both", expand=True, pady=(8, 12))
+
+    canvas = tk.Canvas(list_frame, highlightthickness=0)
+    scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+    checkboxes_frame = ttk.Frame(canvas)
+    window_id = canvas.create_window((0, 0), window=checkboxes_frame, anchor="nw")
+
+    def update_scroll_region(_: object) -> None:
+        canvas.configure(scrollregion=canvas.bbox("all"))
+
+    def resize_inner_frame(event: object) -> None:
+        canvas.itemconfigure(window_id, width=event.width)
+
+    checkboxes_frame.bind("<Configure>", update_scroll_region)
+    canvas.bind("<Configure>", resize_inner_frame)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    for pdf_path, selected in zip(pdf_files, variables):
+        ttk.Checkbutton(
+            checkboxes_frame,
+            text=pdf_path.name,
+            variable=selected,
+        ).pack(anchor="w", fill="x", padx=4, pady=2)
+
+    buttons_frame = ttk.Frame(main_frame)
+    buttons_frame.pack(fill="x")
+
+    ttk.Button(buttons_frame, text="Parser selection", command=submit_selection).pack(
+        side="left", padx=(0, 8)
+    )
+    ttk.Button(buttons_frame, text="Tout cocher", command=select_all).pack(side="left", padx=(0, 8))
+    ttk.Button(buttons_frame, text="Tout decocher", command=clear_all).pack(side="left", padx=(0, 8))
+    ttk.Button(buttons_frame, text="Annuler", command=cancel_selection).pack(side="right")
+
+    root.mainloop()
+
+    if selected_files:
+        print_selected_pdf_files(selected_files)
+    return selected_files
+
+
 def process_directory(
     input_dir: Path,
     output_subdir: str,
     output_type: str = "text",
     converter: PdfConverter | None = None,
+    selected_files: list[Path] | None = None,
 ) -> tuple[int, Path, list[str]]:
-    pdf_files = sorted(path for path in input_dir.glob("*.pdf") if path.is_file())
+    pdf_files = selected_files if selected_files is not None else find_pdf_files(input_dir)
     if not pdf_files:
         raise FileNotFoundError(f"No PDF files found in '{input_dir}'.")
 
@@ -394,7 +669,7 @@ def process_directory(
             article = parse_article_text(pdf_to_text(pdf_path), pdf_path.name)
         except subprocess.CalledProcessError as exc:
             failures.append(f"{pdf_path.name}: pdftotext exit code {exc.returncode}")
-            article = ParsedArticle(pdf_path.name, "", "", [], "", "")
+            article = ParsedArticle(pdf_path.name, "", "", [], "", "", "", "", "", "", "")
         if output_type == "xml":
             write_xml_output(article, output_dir / f"{pdf_path.stem}.xml")
         else:
@@ -431,6 +706,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="pdftotext",
         help="pdftotext executable name or full path.",
     )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Process all PDF files without opening the selection menu.",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Open a Tkinter selection window and fall back to the text menu if unavailable.",
+    )
     return parser
 
 
@@ -443,11 +728,26 @@ def main() -> int:
         parser.error(f"'{input_dir}' is not a directory.")
 
     try:
+        available_pdf_files = find_pdf_files(input_dir)
+        if not available_pdf_files:
+            raise FileNotFoundError
+        if args.all:
+            selected_files = available_pdf_files
+        elif args.gui:
+            selected_files = choose_pdf_files_gui(available_pdf_files)
+            if selected_files is None:
+                selected_files = choose_pdf_files(available_pdf_files)
+        else:
+            selected_files = choose_pdf_files(available_pdf_files)
+        if not selected_files:
+            print("Aucun PDF selectionne.")
+            return 0
         processed_count, output_dir, failures = process_directory(
             input_dir,
             args.output_subdir,
             output_type="xml" if args.xml else "text",
             converter=lambda pdf_path: convert_pdf_to_text(pdf_path, args.pdftotext),
+            selected_files=selected_files,
         )
     except FileNotFoundError:
         parser.error(
