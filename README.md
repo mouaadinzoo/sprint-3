@@ -72,7 +72,7 @@ Chaque fichier `.xml` est encode en UTF-8 et suit cette structure :
 
 ```xml
 <article>
-  <preambule>nom.pdf</preambule>
+  <preamble>nom.pdf</preamble>
   <titre>Titre du papier</titre>
   <auteurs>
     <auteur>
@@ -83,7 +83,7 @@ Chaque fichier `.xml` est encode en UTF-8 et suit cette structure :
   </auteurs>
   <abstract>Resume de l'article</abstract>
   <introduction>Introduction</introduction>
-  <corps>Developpement du papier</corps>
+  <body>Developpement du papier</body>
   <conclusion>Conclusion du papier</conclusion>
   <discussion>Discussion du papier</discussion>
   <biblio>References bibliographiques</biblio>

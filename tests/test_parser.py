@@ -246,7 +246,7 @@ class ParseArticleTextTests(unittest.TestCase):
             self.assertEqual(failures, [])
             xml_text = (output_dir / "paper.xml").read_text(encoding="utf-8")
             self.assertIn("<article>", xml_text)
-            self.assertIn("<preambule>paper.pdf</preambule>", xml_text)
+            self.assertIn("<preamble>paper.pdf</preamble>", xml_text)
             self.assertIn("<titre>XML Output for Scientific Articles</titre>", xml_text)
             self.assertIn("<mail>alice@example.org</mail>", xml_text)
             self.assertIn("<affiliation>University of Test</affiliation>", xml_text)
